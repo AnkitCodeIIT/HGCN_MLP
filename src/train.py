@@ -21,13 +21,29 @@ def main():
 
     g, labels, idx_train, idx_val, idx_test = load_data(param['dataset'], seed=param['seed'])
     feats = g.ndata["feat"].to(device)
+    param["n_classes"] = int(labels.max() + 1)
+    # Ensure graph and features are on same device
+    if g.device != feats.device:
+        g = g.to(feats.device)
+
+    if(feats.requires_grad==False):
+        print(f"feats.requires_grad: {feats.requires_grad}")
+        print(f"\n=== GRADIENT FIXING IN FEATURES ===")
+        feats = feats.clone().detach().requires_grad_(True)
+        print(f"\nfeats_test.requires_grad: {feats.requires_grad}")
+
+    # Update the graph with the new features
+    g.ndata["feat"] = feats
+
+    # Test if we can create gradient
     labels = labels.to(device)
     param['feat_dim'] = g.ndata["feat"].shape[1]
     param['label_dim'] = labels.int().max().item() + 1
-
+       
     if param['exp_setting'] == "tran":
         output_dir = Path.cwd().joinpath("../outputs", "transductive", param['dataset'], f"{param['teacher']}_{param['student']}", f"seed_{param['seed']}")
         indices = (idx_train, idx_val, idx_test)
+
     elif param['exp_setting'] == "ind":
         output_dir = Path.cwd().joinpath("../outputs", "inductive", param['dataset'], f"{param['teacher']}_{param['student']}", f"seed_{param['seed']}")
         indices = graph_split(idx_train, idx_val, idx_test, labels, param)
@@ -39,13 +55,14 @@ def main():
     criterion_l = torch.nn.NLLLoss()
     criterion_t = torch.nn.KLDivLoss(reduction="batchmean", log_target=True)
     evaluator = get_evaluator(param["dataset"])
+    
   
 
 
     if param['ablation_mode'] == 0: 
 
         model_t = Model(param, model_type='teacher').to(device)
-        optimizer_t = optim.Adam(model_t.parameters(), lr=float(1e-2), weight_decay=float(param["weight_decay"]))
+        optimizer_t = optim.Adam(model_t.parameters(), lr=float(param["learning_rate"]), weight_decay=float(param["weight_decay"]))
         out_t, _, test_teacher, _, _,node_energy_teacher,best_IF_t = train_teacher(param, model_t, g, feats, labels, indices, criterion_l, evaluator, optimizer_t)
 
         KD_model = Com_KD_Prob(param)
@@ -64,7 +81,7 @@ def main():
     elif param['ablation_mode'] == 1:
 
         model_t = Model(param, model_type='teacher').to(device)
-        optimizer_t = optim.Adam(model_t.parameters(), lr=float(1e-2), weight_decay=float(param["weight_decay"]))
+        optimizer_t = optim.Adam(model_t.parameters(), lr=float(param["learning_rate"]), weight_decay=float(param["weight_decay"]))
         out_t,test_acc, test_val, test_best, state_t = train_teacher(param, model_t, g, feats, labels, indices, criterion_l, evaluator, optimizer_t)
 
         np.savez(output_dir.joinpath("out_teacher"), out_t.detach().cpu().numpy())
@@ -91,7 +108,7 @@ def main():
         
         model_s = Model(param, model_type='student').to(device)
         optimizer_s = optim.Adam(model_s.parameters(), lr=float(param["learning_rate"]), weight_decay=float(param["weight_decay"]))
-        out_s, test_acc, test_val, test_best, state_s = train_student(param, model_s, g, feats, labels, out_t, indices, criterion_l, criterion_t, evaluator, optimizer_s, KD_model)  
+        out_s, test_acc, test_val, test_best, state_s = train_student(param=param, model=model_s, g=g, feats=feats, labels=labels, out_t_all=out_t, indices=indices, criterion_l=criterion_l, criterion_t=criterion_t, evaluator=evaluator, optimizer=optimizer_s, KD_model=KD_model)  
 
         np.savez(output_dir.joinpath("out_student"), out_s.detach().cpu().numpy())
         torch.save(state_s, output_dir.joinpath("model_student"))
@@ -109,18 +126,25 @@ if __name__ == "__main__":
 
     parser.add_argument("--num_layers", type=int, default=2)
     parser.add_argument("--hidden_dim", type=int, default=64)
-    parser.add_argument("--dropout_t", type=float, default=0.8)
+    parser.add_argument("--dropout_t", type=float, default=0.6)
     parser.add_argument("--dropout_s", type=float, default=0.6)
 
-    parser.add_argument("--lamb", type=float,default=0.0)
-    parser.add_argument("--tau", type=float,default=1.0)
+    parser.add_argument("--lamb", type=float,default=0.3)
+    parser.add_argument("--tau", type=float,default=2.0)
     parser.add_argument("--init_power", type=float,default=1.0)
     parser.add_argument("--momentum", type=float,default=0.9)
     parser.add_argument("--bins_num", type=float,default=50)
+    parser.add_argument("--curvatures", type=float,default=0.1)
 
-    parser.add_argument("--learning_rate", type=float, default=0.01)
+
+    parser.add_argument("--learning_rate", type=float, default=0.001)
     parser.add_argument("--weight_decay", type=float, default=0.0005)
     parser.add_argument("--max_epoch", type=int, default=500)
+    parser.add_argument("--act", type=str, default="relu")
+    parser.add_argument("--bias", type=int, default=1)
+
+    parser.add_argument("--beta", type=float, default=1e-12)
+    parser.add_argument("--gamma", type=float, default=5e-8)
     
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--save_mode", type=int, default=0)
@@ -128,26 +152,34 @@ if __name__ == "__main__":
     parser.add_argument("--ablation_mode", type=int, default=0)
     parser.add_argument("--rec", type=float, default=0.0)
 
+    parser.add_argument("--use_att", type=int, default=1)
+    parser.add_argument("--local_agg", type=int, default=1)
+
     args = parser.parse_args()
-    param = args.__dict__
+    param = vars(parser.parse_args())
     param.update(nni.get_next_parameter())
 
-    if param['data_mode'] == 0:
-        param['dataset'] = 'cora'
-    if param['data_mode'] == 1:
-        param['dataset'] = 'citeseer'
-    if param['data_mode'] == 2:
-        param['dataset'] = 'pubmed'
-    if param['data_mode'] == 3:
-        param['dataset'] = 'coauthor-cs'
-    if param['data_mode'] == 4:
-        param['dataset'] = 'coauthor-phy'
-    if param['data_mode'] == 5:
-        param['dataset'] = 'amazon-photo'
-    if param['data_mode'] == 6:
-        param['dataset'] = 'amazon-com'
-    if param['data_mode'] == 7:
-        param['dataset'] = 'ogbn-arxiv'
+
+    # if param['data_mode'] == 0:
+    #     param['dataset'] = 'cora'
+    # if param['data_mode'] == 1:
+    #     param['dataset'] = 'citeseer'
+    # if param['data_mode'] == 2:
+    #     param['dataset'] = 'pubmed'
+    # if param['data_mode'] == 3:
+    #     param['dataset'] = 'coauthor-cs'
+    # if param['data_mode'] == 4:
+    #     param['dataset'] = 'coauthor-phy'
+    # if param['data_mode'] == 5:
+    #     param['dataset'] = 'amazon-photo'
+    # if param['data_mode'] == 6:
+    #     param['dataset'] = 'amazon-com'
+    # if param['data_mode'] == 7:
+    #     param['dataset'] = 'ogbn-arxiv'
+    # if param['data_mode'] == 8:
+    #     param['dataset'] = 'disease_nc'
+    # if param['data_mode'] == 9:
+    #     param['dataset'] = 'airport'
 
     if param['data_mode'] == 7:
         param['norm_type'] = 'batch'
@@ -158,8 +190,10 @@ if __name__ == "__main__":
     else:
         param['exp_setting'] = 'ind'
 
-    if os.path.exists("../param/best_parameters.json"):
-        param = json.loads(open("../param/best_parameters.json", 'r').read())[param['dataset']][param['exp_setting']][param['teacher']]
+    # if os.path.exists("../param/best_parameters.json"):
+    #     param = json.loads(open("../param/best_parameters.json", 'r').read())[param['dataset']][param['exp_setting']][param['teacher']]
+
+
 
     if param['save_mode'] == 0:
         set_seed(param['seed'])
@@ -189,12 +223,12 @@ if __name__ == "__main__":
             
         nni.report_final_result(np.mean(test_val_list))
       
-    print('Teacher')
-    print('Teacher accuracy',np.mean(test_teacher_list)*100, np.std(test_teacher_list)*100)
-    print('Teacher IF',np.mean(IF_list_teacher),np.std(IF_list_teacher))
-    print('Student')
-    print('Student accuracy',np.mean(test_val_list)*100, np.std(test_val_list)*100)
-    print('Student IF',np.mean(IF_list_student),np.std(IF_list_student))
+        print('Teacher')
+        print('Teacher accuracy',np.mean(test_teacher_list)*100, np.std(test_teacher_list)*100)
+        print('Teacher IF',np.mean(IF_list_teacher),np.std(IF_list_teacher))
+        print('Student')
+        print('Student accuracy',np.mean(test_val_list)*100, np.std(test_val_list)*100)
+        print('Student IF',np.mean(IF_list_student),np.std(IF_list_student))
     outFile = open('../PerformMetrics.csv','a+', newline='')
     writer = csv.writer(outFile, dialect='excel')
     results = [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())]

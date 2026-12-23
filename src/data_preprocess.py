@@ -165,6 +165,32 @@ def binarize_labels(labels, sparse_output=False, return_classes=False):
     label_matrix = binarizer.fit_transform(labels).astype(np.float32)
     return (label_matrix, binarizer.classes_) if return_classes else label_matrix
 
+def fixed_binarize_labels(labels):
+    """
+    Properly binarize labels for both multi-class and binary cases.
+    """
+    labels = np.array(labels)
+    
+    # If already 2D (one-hot), return as is
+    if len(labels.shape) == 2:
+        return labels
+    
+    # Get unique classes
+    unique = np.unique(labels)
+    n_classes = len(unique)
+    n_samples = len(labels)
+    
+    # Create one-hot matrix
+    one_hot = np.zeros((n_samples, n_classes), dtype=int)
+    
+    # Map each class to a column
+    class_to_col = {cls: i for i, cls in enumerate(sorted(unique))}
+    
+    for i, label in enumerate(labels):
+        col = class_to_col[label]
+        one_hot[i, col] = 1
+    
+    return one_hot
 
 def remove_underrepresented_classes(
     g, train_examples_per_class, val_examples_per_class

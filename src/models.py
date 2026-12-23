@@ -9,7 +9,25 @@ import torch.nn as nn
 import torch.nn.functional as F
 from dgl.nn import GraphConv, SAGEConv, GATConv
 from utils import *
+from hyperboloid import *
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+class Linear(nn.Module):
+    """
+    Simple Linear layer with dropout.
+    """
+
+    def __init__(self, in_features, out_features, dropout, act, use_bias):
+        super(Linear, self).__init__()
+        self.dropout = dropout
+        self.linear = nn.Linear(in_features, out_features, use_bias)
+        self.act = act
+
+    def forward(self, x):
+        hidden = self.linear.forward(x)
+        hidden = F.dropout(hidden, self.dropout, training=self.training)
+        out = self.act(hidden)
+        return out
 
 
 class MLP(nn.Module):
@@ -141,16 +159,80 @@ class GraphSAGE(nn.Module):
             
         return h_list, h
 
+class HGCN(nn.Module):
+    def __init__(self, num_layers, input_dim, hidden_dim, output_dim,
+                 dropout_ratio, activation, c, bias=True,
+                 use_att=False, local_agg=False):
+        super(HGCN, self).__init__()
+        assert num_layers > 1, "HGCN requires num_layers > 1"
 
+        self.num_layers = num_layers
+        self.dropout = nn.Dropout(dropout_ratio)
+        self.manifold = Hyperboloid()
+
+        # Trainable curvature per layer — nn.ParameterList ensures
+        # .to(device) moves them automatically with the model
+        self.curvatures = nn.ParameterList([
+            nn.Parameter(torch.Tensor([c])) for _ in range(num_layers + 1)
+        ])
+
+        self.layers = nn.ModuleList()
+
+        # First layer: input_dim → hidden_dim
+        self.layers.append(HyperbolicGraphConvolution(
+            input_dim, hidden_dim,
+            self.curvatures[0], self.curvatures[1],
+            dropout_ratio, activation, bias, use_att, local_agg
+        ))
+
+        # Hidden layers: hidden_dim → hidden_dim
+        for i in range(1, num_layers - 1):
+            self.layers.append(HyperbolicGraphConvolution(
+                hidden_dim, hidden_dim,
+                self.curvatures[i], self.curvatures[i + 1],
+                dropout_ratio, activation, bias, use_att, local_agg
+            ))
+
+        # Final HypGCN layer: hidden_dim → output_dim, no activation
+        # This outputs in hyperbolic space; decoder maps back to Euclidean
+        self.layers.append(HyperbolicGraphConvolution(
+            hidden_dim, output_dim,
+            self.curvatures[num_layers - 1], self.curvatures[num_layers],
+            dropout_ratio, lambda x: x, bias, use_att, local_agg
+        ))
+
+        # Decoder: tangent space at final layer → class logits
+        self.decoder = nn.Linear(output_dim, output_dim, bias=bias)
+
+    def forward(self, adj, feat):
+        # Lift features into hyperbolic space at curvature c[0]
+        feat_tan = self.manifold.proj_tan0(feat, self.curvatures[0])
+        h = self.manifold.expmap0(feat_tan, c=self.curvatures[0])
+        h = self.manifold.proj(h, c=self.curvatures[0])
+
+        h_list = []
+        for l, layer in enumerate(self.layers):
+            h, _ = layer((h, adj))
+            if l != self.num_layers - 1:
+                h = self.dropout(h)
+            h_list.append(h)
+
+        # Map final hyperbolic embedding back to tangent space, then decode
+        h = self.manifold.proj(h, c=self.curvatures[-1])   # guard before logmap0
+        h_tangent = self.manifold.logmap0(h, c=self.curvatures[-1])
+        out = self.decoder(h_tangent)
+        return h_list, out
+    
 class Model(nn.Module):
     def __init__(self, param, model_type=None):
         super(Model, self).__init__()
+        self.param = param
 
         if model_type == 'teacher':
             self.model_name = param["teacher"]
         else:
             self.model_name = param["student"]
-        
+
         if "MLP" in self.model_name:
             self.encoder = MLP(
                 num_layers=param["num_layers"],
@@ -159,6 +241,16 @@ class Model(nn.Module):
                 output_dim=param["label_dim"],
                 dropout_ratio=param["dropout_s"],
                 norm_type=param["norm_type"],
+            )
+        elif "HGCN" in self.model_name:
+            self.encoder = HGCN(
+                num_layers=param["num_layers"],
+                input_dim=param["feat_dim"],     # ← was missing before
+                hidden_dim=param["hidden_dim"],
+                output_dim=param["label_dim"],
+                dropout_ratio=param["dropout_t"],
+                activation=F.relu,
+                c=param["curvatures"],
             )
         elif "GCN" in self.model_name:
             self.encoder = GCN(
@@ -191,6 +283,35 @@ class Model(nn.Module):
     def forward(self, g, feats):
         if "MLP" in self.model_name:
             return self.encoder(feats)[1]
+
+        elif "HGCN" in self.model_name:
+            # Symmetric normalised adjacency with self-loops: D^{-1/2} A D^{-1/2}
+            # This matches the original HGCN paper's preprocessing
+            adj = g.adj().to_dense().to(feats.device)
+            adj = adj + torch.eye(adj.size(0), device=adj.device)
+            deg = adj.sum(dim=1).clamp(min=1)
+            deg_inv_sqrt = deg.pow(-0.5)
+            adj = deg_inv_sqrt.unsqueeze(1) * adj * deg_inv_sqrt.unsqueeze(0)
+
+            # Feature scaling: only datasets with high-norm features need scaling.
+            # airport and disease_nc use raw features (normalize-feats=0 in original).
+            dataset = self.param.get('dataset', '')
+            if dataset in ['cora', 'citeseer', 'pubmed', 'ogbn-arxiv']:
+                c0 = self.encoder.curvatures[0]
+                if isinstance(c0, torch.Tensor):
+                    c0_val = c0.abs().clamp(min=1e-6, max=1.0).item()
+                else:
+                    c0_val = float(c0)
+                max_safe_norm = 0.85 / (c0_val ** 0.5)
+                max_feat_norm = feats.norm(dim=1).max().clamp(min=1e-6)
+                scale = (max_feat_norm / max_safe_norm).clamp(min=1.0)
+                feats_norm = feats / scale
+            else:
+                feats_norm = feats
+
+            _, logits = self.encoder(adj, feats_norm)
+            return logits
+
         else:
             return self.encoder(g, feats)[1]
 
@@ -219,8 +340,8 @@ class Com_KD_Prob(nn.Module):
             weight_t.append(entropy(data_teacher[i]))
         weight_t = np.array(weight_t)
 
-        feats_noise = copy.deepcopy(feats)
-        feats_noise += torch.randn(feats.shape[0], feats.shape[1]).to(device) * self.noise_level
+        # feats_noise = copy.deepcopy(feats)
+        feats_noise = feats + torch.randn(feats.shape[0], feats.shape[1]).to(device) * self.noise_level
         out_noise = model.forward(g, feats_noise).softmax(dim=-1).detach().cpu().numpy()
 
         weight_s = np.zeros(feats.shape[0])

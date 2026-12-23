@@ -4,7 +4,7 @@ import torch
 import shutil
 import random
 import numpy as np
-
+from sklearn.metrics import accuracy_score, f1_score
 
 def set_seed(seed):
     torch.manual_seed(seed)
@@ -61,16 +61,38 @@ def graph_split(idx_train, idx_val, idx_test, labels, param):
 def get_evaluator(dataset):
     def evaluator(out, labels):
         pred = out.argmax(1)
-        return pred.eq(labels).float().mean().item()
+        # Overall accuracy
+        overall_acc = pred.eq(labels).float().mean().item()
+        
+        # Per-class accuracy
+        classes = labels.unique()
+        class_accs = []
+        for c in classes:
+            mask = labels == c
+            class_acc = pred[mask].eq(labels[mask]).float().mean().item()
+            class_accs.append(class_acc)
+        
+        # Biasness = highest class acc - lowest class acc
+        biasness = max(class_accs) - min(class_accs)
+        
+        return overall_acc, biasness
 
     return evaluator
 
 
 
 def extract_indices(g):
-    edge_idx_loop = g.adjacency_matrix().indices()
-    edge_idx_no_loop = dgl.remove_self_loop(g).adjacency_matrix().indices()
+    edge_idx_loop = g.adjacency_matrix().coalesce().indices()
+    edge_idx_no_loop = dgl.remove_self_loop(g).adjacency_matrix().coalesce().indices()
     edge_idx = (edge_idx_loop, edge_idx_no_loop)
     
     return edge_idx
 
+def acc_f1(output, labels, average='binary'):
+    preds = output.max(1)[1].type_as(labels)
+    if preds.is_cuda:
+        preds = preds.cpu()
+        labels = labels.cpu()
+    accuracy = accuracy_score(preds, labels)
+    f1 = f1_score(preds, labels, average=average)
+    return accuracy, f1

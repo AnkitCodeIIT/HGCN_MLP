@@ -4,13 +4,15 @@ import torch
 import numpy as np
 from pathlib import Path
 import scipy.sparse as sp
+import pickle as pkl
+import networkx as nx
 from ogb.nodeproppred import DglNodePropPredDataset
 
 from data_preprocess import *
 
 
 DGL_data = ["cora", "citeseer", "pubmed"]
-CPF_data = ["amazon-com", "amazon-photo", "coauthor-cs", "coauthor-phy"]
+CPF_data = ["amazon-com", "amazon-photo", "coauthor-cs", "coauthor-phy", "disease_nc", "airport"]
 OGB_data = ["ogbn-arxiv", "ogbn-products"]
 
 
@@ -66,25 +68,52 @@ def load_ogb_data(dataset, dataset_path):
 
 
 def load_cpf_data(dataset, dataset_path, seed, labelrate_train=20, labelrate_val=30):
-    data_path = Path.cwd().joinpath(dataset_path, f"{dataset}.npz")
-    if os.path.isfile(data_path):
-        data = load_npz_to_sparse_graph(data_path)
+    if dataset in ["disease_nc","airport"]:
+        # data_path = Path.cwd().joinpath(dataset_path,f"{dataset}")
+        BASE_DIR = Path(__file__).resolve().parent  # src/
+        data_path = (BASE_DIR / "../data" / dataset).resolve()
+        # data_path = "data\disease_nc"
+    
+    else:
+        data_path = Path.cwd().joinpath(dataset_path, f"{dataset}.npz")
+    if os.path.isfile(data_path) or os.path.isdir(data_path):
+        if dataset in ["disease_nc", "airport"]:
+            adj, features, labels, idx_train, idx_val, idx_test = load_hgcn_data_as_cpf_format(dataset, data_path, seed)
+        else:
+            data = load_npz_to_sparse_graph(data_path)
+            # remove self loop and extract the largest CC
+            data = data.standardize()
+            adj, features, labels = data.unpack()
+
+            labels = binarize_labels(labels)
+
+            random_state = np.random.RandomState(seed)
+            idx_train, idx_val, idx_test = get_train_val_test_split(
+                random_state, labels, labelrate_train, labelrate_val
+            )
+
     else:
         raise ValueError(f"{data_path} doesn't exist.")
 
-    # remove self loop and extract the largest CC
+    """# remove self loop and extract the largest CC
     data = data.standardize()
     adj, features, labels = data.unpack()
 
     labels = binarize_labels(labels)
+    labels = torch.LongTensor(labels.argmax(axis=1))
 
     random_state = np.random.RandomState(seed)
     idx_train, idx_val, idx_test = get_train_val_test_split(
         random_state, labels, labelrate_train, labelrate_val
     )
-
-    features = torch.FloatTensor(np.array(features.todense()))
-    labels = torch.LongTensor(labels.argmax(axis=1))
+"""
+    if hasattr(features, 'todense'):
+        # It's a sparse matrix
+        features_dense = np.array(features.todense())
+    else:
+        # It's already a dense numpy array
+        features_dense = np.array(features)
+    features = torch.FloatTensor(np.array(features_dense))
 
     adj = normalize_adj(adj)
     adj_sp = adj.tocoo()
@@ -250,7 +279,32 @@ class SparseGraph:
         """Return the (A, X, z) triplet."""
         return self.adj_matrix, self.attr_matrix, self.labels
 
+def load_hgcn_data_as_cpf_format(dataset, data_path, seed):
+    if dataset == 'disease_nc':
+        adj, features, labels = load_synthetic_data(dataset, use_feats=True, data_path=data_path)
+        val_prop, test_prop = 0.10, 0.60
+    elif dataset == 'airport':
+        adj, features, labels = load_data_airport(dataset, data_path, return_label=True)
+        val_prop, test_prop = 0.15, 0.15
+    else:
+        raise FileNotFoundError(f"{dataset} not supported")
 
+    n = len(labels)
+    val_size   = int(n * val_prop)
+    test_size  = int(n * test_prop)
+    train_size = n - val_size - test_size   # remaining goes to train
+
+    random_state = np.random.RandomState(seed)
+    idx_train, idx_val, idx_test = get_train_val_test_split(
+        random_state,
+        fixed_binarize_labels(labels),
+        train_size=train_size,
+        val_size=val_size,
+        test_size=test_size,
+    )
+    labels = torch.LongTensor(labels)
+    return adj, features, labels, idx_train, idx_val, idx_test
+    
 def load_npz_to_sparse_graph(file_name):
     """Load a SparseGraph from a Numpy binary file.
 
@@ -326,6 +380,7 @@ def sample_per_class(
             if labels[sample_index, class_index] > 0.0:
                 if forbidden_indices is None or sample_index not in forbidden_indices:
                     sample_indices_per_class[class_index].append(sample_index)
+        print(f"Class {class_index}: {len(sample_indices_per_class[class_index])} available samples")
 
     # get specified number of indices for each class
     return np.concatenate(
@@ -352,6 +407,8 @@ def get_train_val_test_split(
 ):
 
     num_samples, num_classes = labels.shape
+
+                
     remaining_indices = list(range(num_samples))
     if train_examples_per_class is not None:
         train_indices = sample_per_class(random_state, labels, train_examples_per_class)
@@ -427,4 +484,54 @@ def load_out_t(out_t_dir):
 
 def load_logits_t(out_t_dir):
     return torch.from_numpy(np.load(out_t_dir.joinpath("logits_teacher.npz"))["arr_0"])
-  
+ 
+def load_synthetic_data(dataset_str, use_feats, data_path):
+    object_to_idx = {}
+    idx_counter = 0
+    edges = []
+    with open(os.path.join(data_path, "{}.edges.csv".format(dataset_str)), 'r') as f:
+        all_edges = f.readlines()
+    for line in all_edges:
+        n1, n2 = line.rstrip().split(',')
+        if n1 in object_to_idx:
+            i = object_to_idx[n1]
+        else:
+            i = idx_counter
+            object_to_idx[n1] = i
+            idx_counter += 1
+        if n2 in object_to_idx:
+            j = object_to_idx[n2]
+        else:
+            j = idx_counter
+            object_to_idx[n2] = j
+            idx_counter += 1
+        edges.append((i, j))
+    adj = np.zeros((len(object_to_idx), len(object_to_idx)))
+    for i, j in edges:
+        adj[i, j] = 1.  # comment this line for directed adjacency matrix
+        adj[j, i] = 1.
+    if use_feats:
+        features = sp.load_npz(os.path.join(data_path, "{}.feats.npz".format(dataset_str)))
+    else:
+        features = sp.eye(adj.shape[0])
+    labels = np.load(os.path.join(data_path, "{}.labels.npy".format(dataset_str)))
+    return sp.csr_matrix(adj), features, labels
+
+
+def load_data_airport(dataset_str, data_path, return_label=False):
+    graph = pkl.load(open(os.path.join(data_path, dataset_str + '.p'), 'rb'))
+    adj = nx.adjacency_matrix(graph)
+    # features = np.array([graph.node[u]['feat'] for u in graph.nodes()])
+    features = np.array([graph.nodes[u]['feat'] for u in graph.nodes()])
+    if return_label:
+        label_idx = 4
+        labels = features[:, label_idx]
+        features = features[:, :label_idx]
+        labels = bin_feat(labels, bins=[7.0/7, 8.0/7, 9.0/7])
+        return sp.csr_matrix(adj), features, labels
+    else:
+        return sp.csr_matrix(adj), features
+
+def bin_feat(feat, bins):
+    digitized = np.digitize(feat, bins)
+    return digitized - digitized.min()
